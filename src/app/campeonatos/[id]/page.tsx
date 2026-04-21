@@ -1,32 +1,41 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useRouter } from "next/navigation";
 import {
   Trophy,
-  Crown,
-  CheckCircle2,
-  ArrowLeft,
-  GitBranch,
-  CalendarDays,
   Users,
+  Plus,
+  Trash2,
+  Save,
+  Shuffle,
+  GitBranch,
+  History,
+  ArrowRight,
+  Search,
+  Crown,
+  CalendarDays,
+  Copy,
   Sparkles,
+  Swords,
+  Medal,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+
+type SaveStatus = "idle" | "saving" | "success" | "error";
+
+type Team = {
+  id?: string | null;
+  team_name: string;
+  player1_name: string;
+  player2_name: string;
+};
 
 type TournamentRow = {
   id: string;
   name: string;
   participant_count: number;
   created_at: string;
-};
-
-type Team = {
-  id: string;
-  tournament_id: string;
-  team_name: string;
-  player1_name: string;
-  player2_name: string;
 };
 
 type MatchRow = {
@@ -39,212 +48,643 @@ type MatchRow = {
   winner_team_id: string | null;
 };
 
-function getRoundLabel(matchCount: number) {
-  if (matchCount === 1) return "Final";
-  if (matchCount === 2) return "Semifinal";
-  if (matchCount === 4) return "Quartas";
-  if (matchCount === 8) return "Oitavas";
-  return `${matchCount} jogos`;
+type TeamRow = {
+  id: string;
+  tournament_id: string;
+  team_name: string;
+  player1_name: string;
+  player2_name: string;
+};
+
+type ParticipantRow = {
+  id: string;
+  tournament_id: string;
+  name: string;
+};
+
+type TournamentCardData = TournamentRow & {
+  status: "Sem chaveamento" | "Em andamento" | "Finalizado";
+  championName: string | null;
+};
+
+function shuffleArray<T>(array: T[]) {
+  const arr = [...array];
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
 }
 
-function isBye(teamName: string) {
-  return teamName === "BYE";
+function nextPowerOfTwo(n: number) {
+  let power = 1;
+  while (power < n) power *= 2;
+  return power;
 }
 
-export default function TournamentDetailsPage() {
-  const params = useParams<{ id: string }>();
+function buildMatchesForBracket(
+  tournamentId: string,
+  teams: Array<{ id?: string | null }>
+) {
+  const bracketSize = nextPowerOfTwo(teams.length);
+  const paddedTeams = [...teams];
+
+  while (paddedTeams.length < bracketSize) {
+    paddedTeams.push({ id: `bye-${paddedTeams.length}` });
+  }
+
+  const allMatches: Array<{
+    tournament_id: string;
+    round_number: number;
+    match_number: number;
+    team1_id: string | null;
+    team2_id: string | null;
+    winner_team_id: string | null;
+  }> = [];
+
+  const firstRoundMatchCount = paddedTeams.length / 2;
+
+  for (let i = 0; i < paddedTeams.length; i += 2) {
+    allMatches.push({
+      tournament_id: tournamentId,
+      round_number: 1,
+      match_number: i / 2 + 1,
+      team1_id: paddedTeams[i]?.id ?? null,
+      team2_id: paddedTeams[i + 1]?.id ?? null,
+      winner_team_id: null,
+    });
+  }
+
+  let currentRoundMatchCount = firstRoundMatchCount;
+  let roundNumber = 1;
+
+  while (currentRoundMatchCount > 1) {
+    currentRoundMatchCount = currentRoundMatchCount / 2;
+    roundNumber += 1;
+
+    for (let match = 1; match <= currentRoundMatchCount; match += 1) {
+      allMatches.push({
+        tournament_id: tournamentId,
+        round_number: roundNumber,
+        match_number: match,
+        team1_id: null,
+        team2_id: null,
+        winner_team_id: null,
+      });
+    }
+  }
+
+  return allMatches;
+}
+
+export default function HomePage() {
   const router = useRouter();
-  const tournamentId = params.id;
 
-  const [tournament, setTournament] = useState<TournamentRow | null>(null);
-  const [teams, setTeams] = useState<Team[]>([]);
-  const [bracket, setBracket] = useState<MatchRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [tournamentName, setTournamentName] = useState("");
+  const [participantCount, setParticipantCount] = useState(8);
+  const [participants, setParticipants] = useState<string[]>(
+    Array.from({ length: 8 }, () => "")
+  );
+
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [message, setMessage] = useState("");
-  const [winnerLoadingId, setWinnerLoadingId] = useState<string | null>(null);
+  const [createdTournamentId, setCreatedTournamentId] = useState<string | null>(null);
+
+  const [teams, setTeams] = useState<Team[]>([]);
+
+  const [saveLoading, setSaveLoading] = useState(false);
+  const [drawLoading, setDrawLoading] = useState(false);
+  const [bracketLoading, setBracketLoading] = useState(false);
+
+  const [oldTournaments, setOldTournaments] = useState<TournamentCardData[]>([]);
+  const [loadingOldTournaments, setLoadingOldTournaments] = useState(true);
+  const [searchTerm, setSearchTerm] = useState("");
+  const [deletingTournamentId, setDeletingTournamentId] = useState<string | null>(null);
+  const [duplicatingTournamentId, setDuplicatingTournamentId] = useState<string | null>(null);
+  const [rerollingTournamentId, setRerollingTournamentId] = useState<string | null>(null);
+
+  const filledParticipants = useMemo(
+    () => participants.map((name) => name.trim()).filter(Boolean),
+    [participants]
+  );
+
+  const filteredTournaments = useMemo(() => {
+    const term = searchTerm.trim().toLowerCase();
+    if (!term) return oldTournaments;
+
+    return oldTournaments.filter((tournament) =>
+      tournament.name.toLowerCase().includes(term)
+    );
+  }, [oldTournaments, searchTerm]);
 
   useEffect(() => {
-    fetchTournament();
-  }, [tournamentId]);
+    fetchOldTournaments();
+  }, []);
 
-  const teamMap = useMemo(() => {
-    const map = new Map<string, Team>();
-    for (const team of teams) {
-      map.set(team.id, team);
+  async function fetchOldTournaments() {
+    try {
+      setLoadingOldTournaments(true);
+
+      const { data: tournamentsData, error: tournamentsError } = await supabase
+        .from("tournaments")
+        .select("id, name, participant_count, created_at")
+        .order("created_at", { ascending: false });
+
+      if (tournamentsError) throw tournamentsError;
+
+      const tournaments = tournamentsData || [];
+
+      if (tournaments.length === 0) {
+        setOldTournaments([]);
+        return;
+      }
+
+      const tournamentIds = tournaments.map((item) => item.id);
+
+      const [{ data: matchesData, error: matchesError }, { data: teamsData, error: teamsError }] =
+        await Promise.all([
+          supabase
+            .from("matches")
+            .select("id, tournament_id, round_number, match_number, team1_id, team2_id, winner_team_id")
+            .in("tournament_id", tournamentIds),
+          supabase
+            .from("teams")
+            .select("id, tournament_id, team_name, player1_name, player2_name")
+            .in("tournament_id", tournamentIds),
+        ]);
+
+      if (matchesError) throw matchesError;
+      if (teamsError) throw teamsError;
+
+      const matches = (matchesData || []) as MatchRow[];
+      const teams = (teamsData || []) as TeamRow[];
+
+      const tournamentCards: TournamentCardData[] = tournaments.map((tournament) => {
+        const tournamentMatches = matches.filter(
+          (match) => match.tournament_id === tournament.id
+        );
+        const tournamentTeams = teams.filter(
+          (team) => team.tournament_id === tournament.id
+        );
+
+        const hasBracket = tournamentMatches.length > 0;
+        const maxRound = hasBracket
+          ? Math.max(...tournamentMatches.map((match) => match.round_number))
+          : 0;
+
+        const finalMatch = tournamentMatches
+          .filter((match) => match.round_number === maxRound)
+          .sort((a, b) => a.match_number - b.match_number)[0];
+
+        const champion =
+          finalMatch?.winner_team_id
+            ? tournamentTeams.find((team) => team.id === finalMatch.winner_team_id)
+            : null;
+
+        let status: TournamentCardData["status"] = "Sem chaveamento";
+        if (hasBracket) status = "Em andamento";
+        if (champion) status = "Finalizado";
+
+        return {
+          ...tournament,
+          status,
+          championName: champion?.team_name ?? null,
+        };
+      });
+
+      setOldTournaments(tournamentCards);
+    } catch (error) {
+      console.error(error);
+    } finally {
+      setLoadingOldTournaments(false);
     }
-    return map;
-  }, [teams]);
+  }
 
-  const bracketRounds = useMemo(() => {
-    const grouped = new Map<number, MatchRow[]>();
+  function updateParticipantCount(newCount: number) {
+    const safeCount = Math.max(2, newCount);
 
-    for (const match of bracket) {
-      if (!grouped.has(match.round_number)) grouped.set(match.round_number, []);
-      grouped.get(match.round_number)!.push(match);
+    setParticipantCount(safeCount);
+    setParticipants((current) => {
+      if (safeCount > current.length) {
+        return [
+          ...current,
+          ...Array.from({ length: safeCount - current.length }, () => ""),
+        ];
+      }
+
+      return current.slice(0, safeCount);
+    });
+  }
+
+  function updateParticipantName(index: number, value: string) {
+    setParticipants((current) => {
+      const copy = [...current];
+      copy[index] = value;
+      return copy;
+    });
+  }
+
+  function addParticipant() {
+    updateParticipantCount(participantCount + 1);
+  }
+
+  function removeParticipant(index: number) {
+    if (participantCount <= 2) return;
+
+    const nextParticipants = participants.filter((_, i) => i !== index);
+    setParticipants(nextParticipants);
+    setParticipantCount(nextParticipants.length);
+  }
+
+  async function handleSaveTournament() {
+    setMessage("");
+
+    const cleanTournamentName = tournamentName.trim();
+    const cleanParticipants = participants.map((name) => name.trim()).filter(Boolean);
+
+    if (!cleanTournamentName) {
+      setSaveStatus("error");
+      setMessage("Digite o nome do campeonato.");
+      return;
     }
 
-    return Array.from(grouped.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([roundNumber, matches]) => ({
-        roundNumber,
-        title: getRoundLabel(matches.length),
-        matches: matches.sort((a, b) => a.match_number - b.match_number),
+    if (cleanParticipants.length < 2) {
+      setSaveStatus("error");
+      setMessage("Adicione pelo menos 2 participantes.");
+      return;
+    }
+
+    if (cleanParticipants.length !== participantCount) {
+      setSaveStatus("error");
+      setMessage("Preencha todos os nomes dos participantes.");
+      return;
+    }
+
+    if (cleanParticipants.length % 2 !== 0) {
+      setSaveStatus("error");
+      setMessage("Para formar duplas, a quantidade precisa ser par.");
+      return;
+    }
+
+    try {
+      setSaveLoading(true);
+      setTeams([]);
+
+      const { data: tournament, error: tournamentError } = await supabase
+        .from("tournaments")
+        .insert({
+          name: cleanTournamentName,
+          participant_count: cleanParticipants.length,
+        })
+        .select()
+        .single();
+
+      if (tournamentError) throw tournamentError;
+
+      const participantRows = cleanParticipants.map((name) => ({
+        tournament_id: tournament.id,
+        name,
       }));
-  }, [bracket]);
 
-  const champion = useMemo(() => {
-    if (bracket.length === 0) return null;
+      const { error: participantsError } = await supabase
+        .from("participants")
+        .insert(participantRows);
 
-    const maxRound = Math.max(...bracket.map((m) => m.round_number));
-    const finalMatch = bracket.find(
-      (match) => match.round_number === maxRound && match.match_number === 1
+      if (participantsError) throw participantsError;
+
+      setCreatedTournamentId(tournament.id);
+      setSaveStatus("success");
+      setMessage("Campeonato salvo com sucesso.");
+      await fetchOldTournaments();
+    } catch (error) {
+      console.error(error);
+      setSaveStatus("error");
+      setMessage("Erro ao salvar campeonato.");
+    } finally {
+      setSaveLoading(false);
+    }
+  }
+
+  async function handleDrawTeams() {
+    if (!createdTournamentId) {
+      setSaveStatus("error");
+      setMessage("Salve o campeonato antes de sortear as duplas.");
+      return;
+    }
+
+    const cleanParticipants = participants.map((name) => name.trim()).filter(Boolean);
+
+    if (cleanParticipants.length < 2 || cleanParticipants.length % 2 !== 0) {
+      setSaveStatus("error");
+      setMessage("É preciso ter quantidade par de participantes.");
+      return;
+    }
+
+    try {
+      setDrawLoading(true);
+      setMessage("");
+
+      const shuffled = shuffleArray(cleanParticipants);
+      const generatedTeams: Team[] = [];
+
+      for (let i = 0; i < shuffled.length; i += 2) {
+        const player1 = shuffled[i];
+        const player2 = shuffled[i + 1];
+
+        generatedTeams.push({
+          player1_name: player1,
+          player2_name: player2,
+          team_name: `${player1} & ${player2}`,
+        });
+      }
+
+      const { error: deleteMatchesError } = await supabase
+        .from("matches")
+        .delete()
+        .eq("tournament_id", createdTournamentId);
+
+      if (deleteMatchesError) throw deleteMatchesError;
+
+      const { error: deleteTeamsError } = await supabase
+        .from("teams")
+        .delete()
+        .eq("tournament_id", createdTournamentId);
+
+      if (deleteTeamsError) throw deleteTeamsError;
+
+      const rowsToInsert = generatedTeams.map((team) => ({
+        tournament_id: createdTournamentId,
+        player1_name: team.player1_name,
+        player2_name: team.player2_name,
+        team_name: team.team_name,
+      }));
+
+      const { data: insertedTeams, error: insertTeamsError } = await supabase
+        .from("teams")
+        .insert(rowsToInsert)
+        .select();
+
+      if (insertTeamsError) throw insertTeamsError;
+
+      setTeams(insertedTeams || []);
+      setSaveStatus("success");
+      setMessage("Duplas sorteadas com sucesso.");
+    } catch (error) {
+      console.error(error);
+      setSaveStatus("error");
+      setMessage("Erro ao sortear as duplas.");
+    } finally {
+      setDrawLoading(false);
+    }
+  }
+
+  async function handleGenerateBracket() {
+    if (!createdTournamentId) {
+      setSaveStatus("error");
+      setMessage("Salve o campeonato antes de gerar o chaveamento.");
+      return;
+    }
+
+    if (teams.length < 2) {
+      setSaveStatus("error");
+      setMessage("Sorteie as duplas antes de gerar o chaveamento.");
+      return;
+    }
+
+    try {
+      setBracketLoading(true);
+      setMessage("");
+
+      const shuffledTeams = shuffleArray(teams);
+      const allMatches = buildMatchesForBracket(createdTournamentId, shuffledTeams);
+
+      const { error: deleteMatchesError } = await supabase
+        .from("matches")
+        .delete()
+        .eq("tournament_id", createdTournamentId);
+
+      if (deleteMatchesError) throw deleteMatchesError;
+
+      const { error: insertMatchesError } = await supabase
+        .from("matches")
+        .insert(allMatches);
+
+      if (insertMatchesError) throw insertMatchesError;
+
+      setSaveStatus("success");
+      setMessage("Chaveamento gerado com sucesso.");
+
+      await fetchOldTournaments();
+      router.push(`/campeonatos/${createdTournamentId}`);
+    } catch (error) {
+      console.error(error);
+      setSaveStatus("error");
+      setMessage("Erro ao gerar o chaveamento.");
+    } finally {
+      setBracketLoading(false);
+    }
+  }
+
+  async function handleDeleteTournament(
+    tournamentId: string,
+    tournamentName: string,
+    event: React.MouseEvent<HTMLButtonElement>
+  ) {
+    event.stopPropagation();
+
+    const confirmed = window.confirm(
+      `Deseja excluir o campeonato "${tournamentName}"?`
     );
 
-    if (!finalMatch?.winner_team_id) return null;
-    return teamMap.get(finalMatch.winner_team_id) || null;
-  }, [bracket, teamMap]);
+    if (!confirmed) return;
 
-  async function fetchTournament() {
     try {
-      setLoading(true);
+      setDeletingTournamentId(tournamentId);
+
+      const { error } = await supabase
+        .from("tournaments")
+        .delete()
+        .eq("id", tournamentId);
+
+      if (error) throw error;
+
+      setOldTournaments((current) =>
+        current.filter((item) => item.id !== tournamentId)
+      );
+
+      if (createdTournamentId === tournamentId) {
+        setCreatedTournamentId(null);
+        setTeams([]);
+      }
+
+      setSaveStatus("success");
+      setMessage("Campeonato excluído com sucesso.");
+    } catch (error) {
+      console.error(error);
+      setSaveStatus("error");
+      setMessage("Erro ao excluir campeonato.");
+    } finally {
+      setDeletingTournamentId(null);
+    }
+  }
+
+  async function handleDuplicateTournament(
+    tournamentId: string,
+    event: React.MouseEvent<HTMLButtonElement>
+  ) {
+    event.stopPropagation();
+
+    try {
+      setDuplicatingTournamentId(tournamentId);
 
       const [
-        { data: tournamentData, error: tournamentError },
-        { data: teamsData, error: teamsError },
-        { data: matchesData, error: matchesError },
+        { data: originalTournament, error: tournamentError },
+        { data: participantRows, error: participantsError },
       ] = await Promise.all([
         supabase
           .from("tournaments")
-          .select("id, name, participant_count, created_at")
+          .select("id, name, participant_count")
           .eq("id", tournamentId)
           .single(),
         supabase
-          .from("teams")
-          .select("id, tournament_id, team_name, player1_name, player2_name")
+          .from("participants")
+          .select("id, tournament_id, name")
           .eq("tournament_id", tournamentId)
           .order("created_at", { ascending: true }),
-        supabase
-          .from("matches")
-          .select("id, tournament_id, round_number, match_number, team1_id, team2_id, winner_team_id")
-          .eq("tournament_id", tournamentId)
-          .order("round_number", { ascending: true })
-          .order("match_number", { ascending: true }),
       ]);
 
       if (tournamentError) throw tournamentError;
-      if (teamsError) throw teamsError;
+      if (participantsError) throw participantsError;
+
+      const { data: newTournament, error: insertTournamentError } = await supabase
+        .from("tournaments")
+        .insert({
+          name: `${originalTournament.name} (cópia)`,
+          participant_count: originalTournament.participant_count,
+        })
+        .select()
+        .single();
+
+      if (insertTournamentError) throw insertTournamentError;
+
+      const participantInserts = (participantRows || []).map((participant) => ({
+        tournament_id: newTournament.id,
+        name: participant.name,
+      }));
+
+      if (participantInserts.length > 0) {
+        const { error: insertParticipantsError } = await supabase
+          .from("participants")
+          .insert(participantInserts);
+
+        if (insertParticipantsError) throw insertParticipantsError;
+      }
+
+      await fetchOldTournaments();
+      setSaveStatus("success");
+      setMessage("Campeonato duplicado com sucesso.");
+      router.push(`/campeonatos/${newTournament.id}`);
+    } catch (error) {
+      console.error(error);
+      setSaveStatus("error");
+      setMessage("Erro ao duplicar campeonato.");
+    } finally {
+      setDuplicatingTournamentId(null);
+    }
+  }
+
+  async function handleRerollTournament(
+    tournamentId: string,
+    tournamentName: string,
+    event: React.MouseEvent<HTMLButtonElement>
+  ) {
+    event.stopPropagation();
+
+    try {
+      setRerollingTournamentId(tournamentId);
+
+      const { data: participantsData, error: participantsError } = await supabase
+        .from("participants")
+        .select("id, tournament_id, name")
+        .eq("tournament_id", tournamentId)
+        .order("created_at", { ascending: true });
+
+      if (participantsError) throw participantsError;
+
+      const participantNames = ((participantsData || []) as ParticipantRow[])
+        .map((item) => item.name.trim())
+        .filter(Boolean);
+
+      if (participantNames.length < 2 || participantNames.length % 2 !== 0) {
+        throw new Error("Participantes inválidos para novo sorteio.");
+      }
+
+      const { data: newTournament, error: insertTournamentError } = await supabase
+        .from("tournaments")
+        .insert({
+          name: `${tournamentName} (novo sorteio)`,
+          participant_count: participantNames.length,
+        })
+        .select()
+        .single();
+
+      if (insertTournamentError) throw insertTournamentError;
+
+      const participantRows = participantNames.map((name) => ({
+        tournament_id: newTournament.id,
+        name,
+      }));
+
+      const { error: insertParticipantsError } = await supabase
+        .from("participants")
+        .insert(participantRows);
+
+      if (insertParticipantsError) throw insertParticipantsError;
+
+      const shuffledNames = shuffleArray(participantNames);
+      const generatedTeams: Team[] = [];
+
+      for (let i = 0; i < shuffledNames.length; i += 2) {
+        generatedTeams.push({
+          team_name: `${shuffledNames[i]} & ${shuffledNames[i + 1]}`,
+          player1_name: shuffledNames[i],
+          player2_name: shuffledNames[i + 1],
+        });
+      }
+
+      const { data: insertedTeams, error: insertTeamsError } = await supabase
+        .from("teams")
+        .insert(
+          generatedTeams.map((team) => ({
+            tournament_id: newTournament.id,
+            team_name: team.team_name,
+            player1_name: team.player1_name,
+            player2_name: team.player2_name,
+          }))
+        )
+        .select();
+
+      if (insertTeamsError) throw insertTeamsError;
+
+      const shuffledTeams = shuffleArray(insertedTeams || []);
+      const allMatches = buildMatchesForBracket(newTournament.id, shuffledTeams);
+
+      const { error: matchesError } = await supabase
+        .from("matches")
+        .insert(allMatches);
+
       if (matchesError) throw matchesError;
 
-      setTournament(tournamentData);
-      setTeams(teamsData || []);
-      setBracket(matchesData || []);
+      await fetchOldTournaments();
+      setSaveStatus("success");
+      setMessage("Novo sorteio criado com sucesso.");
+      router.push(`/campeonatos/${newTournament.id}`);
     } catch (error) {
       console.error(error);
-      setMessage("Erro ao carregar campeonato.");
+      setSaveStatus("error");
+      setMessage("Erro ao criar novo sorteio.");
     } finally {
-      setLoading(false);
-    }
-  }
-
-  function getTeamById(teamId: string | null) {
-    if (!teamId) return null;
-    return teamMap.get(teamId) ?? null;
-  }
-
-  function getTeamNameById(teamId: string | null) {
-    if (!teamId) return "A definir";
-    const team = getTeamById(teamId);
-    return team?.team_name ?? "A definir";
-  }
-
-  async function persistMatches(matchesToPersist: MatchRow[]) {
-    await Promise.all(
-      matchesToPersist.map((match) =>
-        supabase
-          .from("matches")
-          .update({
-            team1_id: match.team1_id,
-            team2_id: match.team2_id,
-            winner_team_id: match.winner_team_id,
-          })
-          .eq("id", match.id)
-      )
-    );
-  }
-
-  function propagateToNextRounds(matches: MatchRow[], changedMatchId: string): MatchRow[] {
-    const cloned = matches.map((m) => ({ ...m }));
-
-    function recurse(sourceMatchId: string) {
-      const source = cloned.find((m) => m.id === sourceMatchId);
-      if (!source) return;
-
-      const nextRound = source.round_number + 1;
-      const nextMatchNumber = Math.ceil(source.match_number / 2);
-
-      const target = cloned.find(
-        (m) => m.round_number === nextRound && m.match_number === nextMatchNumber
-      );
-
-      if (!target) return;
-
-      const sourceFeedsTeam1 = source.match_number % 2 === 1;
-
-      if (sourceFeedsTeam1) {
-        target.team1_id = source.winner_team_id;
-      } else {
-        target.team2_id = source.winner_team_id;
-      }
-
-      const validWinner =
-        target.winner_team_id &&
-        (target.winner_team_id === target.team1_id ||
-          target.winner_team_id === target.team2_id);
-
-      if (!validWinner) {
-        const oldWinner = target.winner_team_id;
-        target.winner_team_id = null;
-
-        if (oldWinner !== null) {
-          recurse(target.id);
-        }
-      }
-    }
-
-    recurse(changedMatchId);
-    return cloned;
-  }
-
-  async function handleSelectWinner(matchId: string, winnerTeamId: string | null) {
-    try {
-      setWinnerLoadingId(matchId);
-      setMessage("");
-
-      const updatedMatches = bracket.map((match) =>
-        match.id === matchId ? { ...match, winner_team_id: winnerTeamId } : { ...match }
-      );
-
-      const withPropagation = propagateToNextRounds(updatedMatches, matchId);
-
-      const changedMatches = withPropagation.filter((updated) => {
-        const original = bracket.find((item) => item.id === updated.id);
-        if (!original) return true;
-
-        return (
-          original.team1_id !== updated.team1_id ||
-          original.team2_id !== updated.team2_id ||
-          original.winner_team_id !== updated.winner_team_id
-        );
-      });
-
-      await persistMatches(changedMatches);
-      setBracket(withPropagation);
-      setMessage("Vencedor atualizado com sucesso.");
-    } catch (error) {
-      console.error(error);
-      setMessage("Erro ao atualizar vencedor.");
-    } finally {
-      setWinnerLoadingId(null);
+      setRerollingTournamentId(null);
     }
   }
 
@@ -252,236 +692,343 @@ export default function TournamentDetailsPage() {
     return new Date(date).toLocaleString("pt-BR");
   }
 
-  if (loading) {
-    return (
-      <main className="min-h-screen bg-[radial-gradient(circle_at_top_left,_rgba(251,191,36,0.18),_transparent_28%),radial-gradient(circle_at_top_right,_rgba(168,85,247,0.12),_transparent_24%),linear-gradient(to_bottom_right,_#f8fafc,_#fff7ed,_#eef2ff)] p-6">
-        <div className="mx-auto max-w-7xl rounded-[32px] bg-white p-6 shadow-xl">
-          Carregando campeonato...
-        </div>
-      </main>
-    );
-  }
+  function getStatusStyles(status: TournamentCardData["status"]) {
+    if (status === "Finalizado") {
+      return "bg-emerald-400/15 text-emerald-700 ring-1 ring-emerald-300/40";
+    }
 
-  if (!tournament) {
-    return (
-      <main className="min-h-screen bg-[radial-gradient(circle_at_top_left,_rgba(251,191,36,0.18),_transparent_28%),radial-gradient(circle_at_top_right,_rgba(168,85,247,0.12),_transparent_24%),linear-gradient(to_bottom_right,_#f8fafc,_#fff7ed,_#eef2ff)] p-6">
-        <div className="mx-auto max-w-7xl rounded-[32px] bg-white p-6 shadow-xl">
-          Campeonato não encontrado.
-        </div>
-      </main>
-    );
+    if (status === "Em andamento") {
+      return "bg-amber-400/15 text-amber-700 ring-1 ring-amber-300/40";
+    }
+
+    return "bg-slate-400/10 text-slate-700 ring-1 ring-slate-300/50";
   }
 
   return (
     <main className="min-h-screen bg-[radial-gradient(circle_at_top_left,_rgba(251,191,36,0.18),_transparent_28%),radial-gradient(circle_at_top_right,_rgba(168,85,247,0.12),_transparent_24%),linear-gradient(to_bottom_right,_#f8fafc,_#fff7ed,_#eef2ff)]">
       <div className="mx-auto max-w-7xl px-4 py-8 md:px-6">
-        <div className="mb-8 overflow-hidden rounded-[32px] border border-white/60 bg-gradient-to-r from-slate-950 via-slate-900 to-violet-950 p-6 text-white shadow-2xl">
+        <div className="mb-8 overflow-hidden rounded-[32px] border border-white/60 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 p-6 text-white shadow-2xl">
           <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex items-start gap-4">
-              <button
-                type="button"
-                onClick={() => router.push("/")}
-                className="rounded-2xl bg-white/10 p-3 text-white ring-1 ring-white/20 backdrop-blur transition hover:bg-white/20"
-              >
-                <ArrowLeft className="h-5 w-5" />
-              </button>
-
               <div className="rounded-3xl bg-white/10 p-4 ring-1 ring-white/20 backdrop-blur">
                 <Trophy className="h-8 w-8 text-amber-300" />
               </div>
 
               <div>
-                <div className="mb-3 inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-xs font-bold uppercase tracking-[0.22em] text-violet-200 ring-1 ring-white/10">
+                <div className="mb-3 inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-xs font-bold uppercase tracking-[0.22em] text-amber-200 ring-1 ring-white/10">
                   <Sparkles className="h-3.5 w-3.5" />
-                  Visão do campeonato
+                  Torneio & Chaveamento
                 </div>
 
                 <h1 className="text-3xl font-black tracking-tight md:text-5xl">
-                  {tournament.name}
+                  Campeonato de Buraco
                 </h1>
-
-                <div className="mt-3 flex flex-wrap items-center gap-3 text-sm text-slate-200">
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 ring-1 ring-white/10">
-                    <Users className="h-4 w-4" />
-                    {tournament.participant_count} participantes
-                  </span>
-
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 ring-1 ring-white/10">
-                    <CalendarDays className="h-4 w-4" />
-                    {formatDate(tournament.created_at)}
-                  </span>
-                </div>
+                <p className="mt-2 max-w-2xl text-sm text-slate-200 md:text-base">
+                  Crie campeonatos, sorteie duplas, gere chaveamentos e acompanhe o campeão com uma cara muito mais de evento.
+                </p>
               </div>
             </div>
 
-            {champion ? (
-              <div className="rounded-[28px] border border-amber-300/30 bg-gradient-to-r from-amber-400/15 to-yellow-300/10 px-5 py-4 shadow-lg backdrop-blur">
-                <div className="flex items-center gap-3">
-                  <div className="rounded-2xl bg-amber-500 p-3 text-white shadow">
-                    <Crown className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <p className="text-xs font-bold uppercase tracking-[0.18em] text-amber-200">
-                      Campeão
-                    </p>
-                    <p className="text-lg font-black text-white">
-                      {champion.team_name}
-                    </p>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="rounded-[28px] border border-white/10 bg-white/10 px-5 py-4 backdrop-blur">
-                <p className="text-xs font-bold uppercase tracking-[0.18em] text-slate-300">
-                  Status
-                </p>
-                <p className="mt-1 text-sm font-bold text-white">
-                  Defina os vencedores para descobrir o campeão
+            <div className="flex gap-3">
+              <div className="flex-1 min-w-0 rounded-3xl bg-white/10 p-4 text-center ring-1 ring-white/10 backdrop-blur">
+                <p className="text-2xl font-black">{oldTournaments.length}</p>
+                <p className="text-[11px] uppercase tracking-[0.16em] text-slate-200 sm:text-xs">
+                  Torneios
                 </p>
               </div>
-            )}
+
+              <div className="flex-1 min-w-0 rounded-3xl bg-white/10 p-4 text-center ring-1 ring-white/10 backdrop-blur">
+                <p className="text-2xl font-black">
+                  {filteredTournaments.filter((t) => t.status === "Em andamento").length}
+                </p>
+                <p className="text-[11px] uppercase tracking-[0.16em] text-slate-200 sm:text-xs">
+                  Ao vivo
+                </p>
+              </div>
+
+              <div className="flex-1 min-w-0 rounded-3xl bg-white/10 p-4 text-center ring-1 ring-white/10 backdrop-blur">
+                <p className="text-2xl font-black">
+                  {filteredTournaments.filter((t) => t.status === "Finalizado").length}
+                </p>
+                <p className="text-[11px] uppercase tracking-[0.12em] text-slate-200 sm:text-xs">
+                  Finalizados
+                </p>
+              </div>
+            </div>
           </div>
         </div>
 
-        {message && (
-          <div className="mb-6 rounded-2xl bg-slate-950 px-4 py-3 text-sm font-bold text-white shadow-lg">
-            {message}
-          </div>
-        )}
+        <div className="grid gap-6 xl:grid-cols-[1.05fr_0.95fr]">
+          <section className="rounded-[32px] border border-white/70 bg-white/75 p-6 shadow-xl backdrop-blur">
+            <div className="mb-6 flex items-center gap-3">
+              <div className="rounded-2xl bg-slate-900 p-3 text-white">
+                <Medal className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-2xl font-black text-slate-900">Novo campeonato</h2>
+                <p className="text-sm text-slate-600">Monte um torneio novo em poucos passos.</p>
+              </div>
+            </div>
 
-        <section className="rounded-[32px] border border-white/70 bg-white/75 p-6 shadow-xl backdrop-blur">
-          <div className="mb-5 flex items-center gap-3">
-            <div className="rounded-2xl bg-emerald-600 p-3 text-white">
-              <GitBranch className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-2xl font-black text-slate-900">Chaveamento</h2>
-              <p className="text-sm text-slate-600">Escolha os vencedores e acompanhe o avanço automático.</p>
-            </div>
-          </div>
+            <div className="space-y-5">
+              <div>
+                <label className="mb-2 block text-sm font-bold text-slate-700">
+                  Nome do campeonato
+                </label>
+                <input
+                  value={tournamentName}
+                  onChange={(e) => setTournamentName(e.target.value)}
+                  placeholder="Ex.: Buraco da Família"
+                  className="w-full rounded-2xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none transition focus:border-amber-500 focus:ring-4 focus:ring-amber-100"
+                />
+              </div>
 
-          {bracketRounds.length === 0 ? (
-            <div className="rounded-3xl bg-slate-100 p-4 text-sm text-slate-600">
-              Esse campeonato ainda não tem chaveamento.
-            </div>
-          ) : (
-            <div className="overflow-x-auto pb-2">
-              <div className="flex min-w-max gap-6">
-                {bracketRounds.map((round) => (
-                  <div key={round.roundNumber} className="w-[330px] shrink-0">
-                    <div className="mb-4">
-                      <span className="inline-flex rounded-full bg-slate-950 px-4 py-2 text-xs font-black uppercase tracking-[0.18em] text-white shadow">
-                        {round.title}
-                      </span>
+              <div>
+                <label className="mb-2 block text-sm font-bold text-slate-700">
+                  Número de participantes
+                </label>
+                <input
+                  type="number"
+                  min={2}
+                  value={participantCount}
+                  onChange={(e) => updateParticipantCount(Number(e.target.value || 2))}
+                  className="w-full rounded-2xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none transition focus:border-amber-500 focus:ring-4 focus:ring-amber-100"
+                />
+              </div>
+
+              <div className="rounded-3xl border border-amber-200 bg-gradient-to-r from-amber-50 to-orange-50 p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Users className="h-5 w-5 text-amber-700" />
+                    <h3 className="text-lg font-black text-slate-900">Participantes</h3>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={addParticipant}
+                    className="inline-flex items-center gap-2 rounded-2xl bg-white px-4 py-2 text-sm font-bold text-slate-700 ring-1 ring-slate-200 transition hover:scale-[1.02]"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Adicionar
+                  </button>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {participants.map((participant, index) => (
+                    <div
+                      key={index}
+                      className="flex items-center gap-2 rounded-2xl bg-white/90 p-2 shadow-sm ring-1 ring-white"
+                    >
+                      <input
+                        value={participant}
+                        onChange={(e) => updateParticipantName(index, e.target.value)}
+                        placeholder={`Participante ${index + 1}`}
+                        className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 outline-none transition focus:border-amber-500"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => removeParticipant(index)}
+                        disabled={participantCount <= 2}
+                        className="rounded-xl border border-slate-200 bg-white p-3 text-slate-600 transition hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
                     </div>
+                  ))}
+                </div>
+              </div>
 
-                    <div className="space-y-4">
-                      {round.matches.map((match) => {
-                        const team1 = getTeamById(match.team1_id);
-                        const team2 = getTeamById(match.team2_id);
+              <div className="grid gap-3 md:grid-cols-3">
+                <button
+                  type="button"
+                  onClick={handleSaveTournament}
+                  disabled={saveLoading}
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl bg-slate-950 px-5 py-3 font-black text-white shadow-lg transition hover:-translate-y-0.5 disabled:opacity-60"
+                >
+                  <Save className="h-4 w-4" />
+                  {saveLoading ? "Salvando..." : "Salvar"}
+                </button>
 
-                        const team1Name = getTeamNameById(match.team1_id);
-                        const team2Name = getTeamNameById(match.team2_id);
+                <button
+                  type="button"
+                  onClick={handleDrawTeams}
+                  disabled={drawLoading || !createdTournamentId}
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 px-5 py-3 font-black text-white shadow-lg transition hover:-translate-y-0.5 disabled:opacity-50"
+                >
+                  <Shuffle className="h-4 w-4" />
+                  {drawLoading ? "Sorteando..." : "Sortear duplas"}
+                </button>
 
-                        const team1Winner = match.winner_team_id === match.team1_id;
-                        const team2Winner = match.winner_team_id === match.team2_id;
+                <button
+                  type="button"
+                  onClick={handleGenerateBracket}
+                  disabled={bracketLoading || teams.length === 0}
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 px-5 py-3 font-black text-white shadow-lg transition hover:-translate-y-0.5 disabled:opacity-50"
+                >
+                  <GitBranch className="h-4 w-4" />
+                  {bracketLoading ? "Gerando..." : "Gerar chaveamento"}
+                </button>
+              </div>
 
-                        const team1Disabled = !match.team1_id || isBye(team1Name);
-                        const team2Disabled = !match.team2_id || isBye(team2Name);
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="rounded-2xl bg-slate-100 p-4">
+                  <p className="text-xs font-bold uppercase tracking-[0.18em] text-slate-500">
+                    Preenchidos
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-slate-900">
+                    {filledParticipants.length}/{participantCount}
+                  </p>
+                </div>
 
-                        return (
-                          <div
-                            key={match.id}
-                            className="rounded-[28px] border border-slate-200 bg-gradient-to-br from-white via-white to-slate-50 p-4 shadow-sm"
-                          >
-                            <div className="mb-3 flex items-center justify-between">
-                              <p className="text-xs font-black uppercase tracking-[0.18em] text-slate-500">
-                                Jogo {match.match_number}
-                              </p>
+                <div className="rounded-2xl bg-slate-100 p-4">
+                  <p className="text-xs font-bold uppercase tracking-[0.18em] text-slate-500">
+                    Duplas atuais
+                  </p>
+                  <p className="mt-1 text-2xl font-black text-slate-900">
+                    {teams.length}
+                  </p>
+                </div>
 
-                              {match.winner_team_id && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-3 py-1 text-xs font-black text-emerald-700 ring-1 ring-emerald-200">
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                  Definido
-                                </span>
-                              )}
-                            </div>
+                <div className="rounded-2xl bg-slate-100 p-4">
+                  <p className="text-xs font-bold uppercase tracking-[0.18em] text-slate-500">
+                    Formato
+                  </p>
+                  <p className="mt-1 text-lg font-black text-slate-900">
+                    {participantCount % 2 === 0 ? "Par ✅" : "Ímpar ⚠️"}
+                  </p>
+                </div>
+              </div>
 
-                            <div className="space-y-3">
-                              <button
-                                type="button"
-                                disabled={winnerLoadingId === match.id || team1Disabled}
-                                onClick={() => handleSelectWinner(match.id, match.team1_id)}
-                                className={`w-full rounded-2xl border px-4 py-3 text-left transition ${
-                                  team1Winner
-                                    ? "border-emerald-300 bg-gradient-to-r from-emerald-50 to-teal-50 ring-2 ring-emerald-200"
-                                    : "border-slate-200 bg-white hover:bg-slate-50"
-                                } ${team1Disabled ? "cursor-not-allowed opacity-50" : "hover:-translate-y-0.5"}`}
-                              >
-                                <div className="flex items-center justify-between gap-3">
-                                  <div>
-                                    <p className="text-sm font-black text-slate-900">
-                                      {team1Name}
-                                    </p>
-                                    {team1 && !isBye(team1.team_name) && (
-                                      <p className="mt-1 text-xs text-slate-500">
-                                        {team1.player1_name} + {team1.player2_name}
-                                      </p>
-                                    )}
-                                  </div>
+              {message && (
+                <div
+                  className={`rounded-2xl px-4 py-3 text-sm font-bold ${
+                    saveStatus === "success"
+                      ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                      : "bg-red-50 text-red-700 ring-1 ring-red-200"
+                  }`}
+                >
+                  {message}
+                </div>
+              )}
+            </div>
+          </section>
 
-                                  {team1Winner && (
-                                    <span className="rounded-full bg-emerald-600 px-3 py-1 text-xs font-black text-white shadow">
-                                      Vencedor
-                                    </span>
-                                  )}
-                                </div>
-                              </button>
+          <aside className="rounded-[32px] border border-white/70 bg-white/75 p-6 shadow-xl backdrop-blur">
+            <div className="mb-5 flex items-center gap-3">
+              <div className="rounded-2xl bg-violet-600 p-3 text-white">
+                <History className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-2xl font-black text-slate-900">Campeonatos antigos</h2>
+                <p className="text-sm text-slate-600">Abra, duplique ou gere novo sorteio.</p>
+              </div>
+            </div>
 
-                              <div className="text-center text-xs font-black uppercase tracking-[0.24em] text-slate-400">
-                                vs
-                              </div>
+            <div className="mb-4 relative">
+              <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar campeonato..."
+                className="w-full rounded-2xl border border-slate-300 bg-white py-3 pl-11 pr-4 text-slate-900 outline-none transition focus:border-violet-500 focus:ring-4 focus:ring-violet-100"
+              />
+            </div>
 
-                              <button
-                                type="button"
-                                disabled={winnerLoadingId === match.id || team2Disabled}
-                                onClick={() => handleSelectWinner(match.id, match.team2_id)}
-                                className={`w-full rounded-2xl border px-4 py-3 text-left transition ${
-                                  team2Winner
-                                    ? "border-emerald-300 bg-gradient-to-r from-emerald-50 to-teal-50 ring-2 ring-emerald-200"
-                                    : "border-slate-200 bg-white hover:bg-slate-50"
-                                } ${team2Disabled ? "cursor-not-allowed opacity-50" : "hover:-translate-y-0.5"}`}
-                              >
-                                <div className="flex items-center justify-between gap-3">
-                                  <div>
-                                    <p className="text-sm font-black text-slate-900">
-                                      {team2Name}
-                                    </p>
-                                    {team2 && !isBye(team2.team_name) && (
-                                      <p className="mt-1 text-xs text-slate-500">
-                                        {team2.player1_name} + {team2.player2_name}
-                                      </p>
-                                    )}
-                                  </div>
+            {loadingOldTournaments ? (
+              <div className="rounded-2xl bg-slate-100 p-4 text-sm text-slate-600">
+                Carregando campeonatos...
+              </div>
+            ) : filteredTournaments.length === 0 ? (
+              <div className="rounded-2xl bg-slate-100 p-4 text-sm text-slate-600">
+                Nenhum campeonato encontrado.
+              </div>
+            ) : (
+              <div className="space-y-4 max-h-[780px] overflow-y-auto pr-1">
+                {filteredTournaments.map((tournament) => (
+                  <div
+                    key={tournament.id}
+                    className="overflow-hidden rounded-[28px] border border-slate-200 bg-gradient-to-br from-white via-white to-slate-50 shadow-sm transition hover:-translate-y-0.5 hover:shadow-lg"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => router.push(`/campeonatos/${tournament.id}`)}
+                      className="w-full p-5 text-left"
+                    >
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="min-w-0 flex-1">
+                          <div className="mb-2 flex flex-wrap items-center gap-2">
+                            <span className={`rounded-full px-3 py-1 text-xs font-black ${getStatusStyles(tournament.status)}`}>
+                              {tournament.status}
+                            </span>
 
-                                  {team2Winner && (
-                                    <span className="rounded-full bg-emerald-600 px-3 py-1 text-xs font-black text-white shadow">
-                                      Vencedor
-                                    </span>
-                                  )}
-                                </div>
-                              </button>
-                            </div>
+                            <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-black text-slate-700 ring-1 ring-slate-200">
+                              {tournament.participant_count} participantes
+                            </span>
                           </div>
-                        );
-                      })}
+
+                          <p className="truncate text-xl font-black text-slate-900">
+                            {tournament.name}
+                          </p>
+
+                          {tournament.championName && (
+                            <div className="mt-3 inline-flex items-center gap-2 rounded-2xl bg-amber-50 px-3 py-2 text-sm font-bold text-amber-800 ring-1 ring-amber-200">
+                              <Crown className="h-4 w-4" />
+                              Campeão: {tournament.championName}
+                            </div>
+                          )}
+
+                          <div className="mt-3 inline-flex items-center gap-2 text-xs font-medium text-slate-500">
+                            <CalendarDays className="h-3.5 w-3.5" />
+                            {formatDate(tournament.created_at)}
+                          </div>
+                        </div>
+
+                        <div className="rounded-2xl bg-slate-900 p-2 text-white shadow">
+                          <ArrowRight className="h-4 w-4" />
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="grid grid-cols-1 gap-2 border-t border-slate-200 bg-slate-50 p-3 sm:grid-cols-3">
+                      <button
+                        type="button"
+                        onClick={(event) => handleDuplicateTournament(tournament.id, event)}
+                        disabled={duplicatingTournamentId === tournament.id}
+                        className="inline-flex items-center justify-center gap-2 rounded-2xl bg-white px-3 py-3 text-xs font-black text-slate-700 ring-1 ring-slate-200 transition hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        Duplicar
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(event) => handleRerollTournament(tournament.id, tournament.name, event)}
+                        disabled={rerollingTournamentId === tournament.id}
+                        className="inline-flex items-center justify-center gap-2 rounded-2xl bg-white px-3 py-3 text-xs font-black text-amber-700 ring-1 ring-amber-200 transition hover:bg-amber-50 disabled:opacity-50"
+                      >
+                        <Swords className="h-3.5 w-3.5" />
+                        Novo sorteio
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(event) =>
+                          handleDeleteTournament(tournament.id, tournament.name, event)
+                        }
+                        disabled={deletingTournamentId === tournament.id}
+                        className="inline-flex items-center justify-center gap-2 rounded-2xl bg-white px-3 py-3 text-xs font-black text-red-600 ring-1 ring-red-200 transition hover:bg-red-50 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Excluir
+                      </button>
                     </div>
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-        </section>
+            )}
+          </aside>
+        </div>
       </div>
     </main>
   );
